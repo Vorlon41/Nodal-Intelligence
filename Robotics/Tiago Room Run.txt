@@ -1,0 +1,602 @@
+# Import the Libraries
+from controller import Robot
+import math
+import numpy as np
+from scipy.ndimage import binary_dilation, gaussian_filter
+
+
+# Initialize Robot
+robot = Robot()
+timestep = int(robot.getBasicTimeStep())
+
+
+# Initialize Devices
+gps = robot.getDevice("gps")
+gps.enable(timestep)
+
+compass = robot.getDevice("compass")
+compass.enable(timestep)
+
+lidar = robot.getDevice("lidar")
+lidar.enable(timestep)
+
+left_motor = robot.getDevice("wheel_left_joint")
+right_motor = robot.getDevice("wheel_right_joint")
+
+map_display = robot.getDevice("map_display")
+traj_display = robot.getDevice("traj_display")
+cspace_display = robot.getDevice("cspace_display")
+
+
+# Configure Motors for Velocity Control
+left_motor.setPosition(float("inf"))
+right_motor.setPosition(float("inf"))
+
+left_motor.setVelocity(0.0)
+right_motor.setVelocity(0.0)
+
+
+# LiDAR Parameters
+lidar_res = lidar.getHorizontalResolution()
+lidar_fov = lidar.getFov()
+lidar_max = lidar.getMaxRange()
+
+LIDAR_EDGE_TRIM = 80
+LIDAR_SAMPLE_STEP = 5
+
+
+# Navigation Parameters
+MAX_SPEED = 6.28
+
+p_alpha = 4.5
+p_rho = 3.5
+
+ANGLE_THRESHOLD = math.radians(20)
+WAYPOINT_THRESHOLD = 0.30
+
+
+# Define Waypoints
+waypoints = [
+    (0.542, -1.145),
+    (0.445, -3.2),
+    (-1.75, -3.2),
+    (-1.7, -1.15),
+    (-1.7, 0.32),
+    (0.47, 0.04),
+]
+
+
+# Forward and Reverse Navigation
+full_path = waypoints + waypoints[-2::-1]
+
+goal_idx = 0
+trajectory_pixels = []
+
+
+# Occupancy Map Parameters
+MAP_SIZE = 300
+MAP_RES = 0.04
+
+MAP_CENTER_X = 0.0
+MAP_CENTER_Y = -1.5
+
+OCCUPIED_INCREMENT = 0.20
+FREE_DECREMENT = 0.05
+
+RAY_STEP = MAP_RES
+
+
+# Configuration Space Parameters
+ROBOT_RADIUS = 0.30
+SAFETY_MARGIN = 0.05
+
+INFLATION_RADIUS = ROBOT_RADIUS + SAFETY_MARGIN
+
+INFLATION_CELLS = math.ceil(
+    INFLATION_RADIUS / MAP_RES
+)
+
+OCCUPANCY_THRESHOLD = 0.75
+
+
+# Initialize Occupancy Grid
+# 0.0 = Free
+# 0.5 = Unknown
+# 1.0 = Occupied
+
+occupancy = np.full(
+    (MAP_SIZE, MAP_SIZE),
+    0.5,
+    dtype=np.float32
+)
+
+
+# Normalize Angle
+def normalize_angle(a):
+
+    return math.atan2(
+        math.sin(a),
+        math.cos(a)
+    )
+
+
+# Retrieve Robot Pose
+def get_pose():
+
+    g = gps.getValues()
+
+    x = g[0]
+    y = g[1]
+
+    c = compass.getValues()
+
+    theta = math.atan2(c[0], c[1])
+
+    return x, y, theta
+
+
+# Convert World Coordinates to Map Coordinates
+def world_to_map(wx, wy):
+
+    mx = math.floor(
+        (wx - MAP_CENTER_X) / MAP_RES
+        + MAP_SIZE / 2
+    )
+
+    my = math.floor(
+        (wy - MAP_CENTER_Y) / MAP_RES
+        + MAP_SIZE / 2
+    )
+
+    return mx, my
+
+
+# Check Map Boundaries
+def inside_map(mx, my):
+
+    return (
+        0 <= mx < MAP_SIZE
+        and 0 <= my < MAP_SIZE
+    )
+
+
+# Convert Map Coordinates to Display Coordinates
+def map_to_display(mx, my, display):
+
+    width = display.getWidth()
+    height = display.getHeight()
+
+    px = int(
+        mx * width / MAP_SIZE
+    )
+
+    py = int(
+        (MAP_SIZE - 1 - my)
+        * height / MAP_SIZE
+    )
+
+    return px, py
+
+
+# Update Occupancy Grid
+def update_map(x, y, theta, ranges):
+
+    edge_trim = min(
+        LIDAR_EDGE_TRIM,
+        lidar_res // 4
+    )
+
+    for i in range(
+        edge_trim,
+        lidar_res - edge_trim,
+        LIDAR_SAMPLE_STEP
+    ):
+
+        r = ranges[i]
+
+        # Ignore Invalid Measurements
+        if math.isnan(r) or r <= 0.01:
+            continue
+
+        # Determine Whether an Obstacle Was Detected
+        obstacle_detected = (
+            math.isfinite(r)
+            and r < lidar_max
+        )
+
+        # Maximum-Range Measurements Represent Free Space
+        if not obstacle_detected:
+            r = lidar_max
+
+        # Calculate Global LiDAR Beam Angle
+        angle = (
+            theta
+            - lidar_fov / 2
+            + (i / max(lidar_res - 1, 1))
+            * lidar_fov
+        )
+
+        cos_angle = math.cos(angle)
+        sin_angle = math.sin(angle)
+
+        # Calculate Beam Endpoint
+        ox = x + r * cos_angle
+        oy = y + r * sin_angle
+
+        mx, my = world_to_map(ox, oy)
+
+        endpoint = (mx, my)
+
+        # Ray Trace Free Space
+        d = RAY_STEP
+
+        visited_cells = set()
+
+        while d < r:
+
+            fx = x + d * cos_angle
+            fy = y + d * sin_angle
+
+            fmx, fmy = world_to_map(fx, fy)
+
+            cell = (fmx, fmy)
+
+            # Prevent Repeated Updates to the Same Cell
+            if cell in visited_cells:
+
+                d += RAY_STEP
+                continue
+
+            visited_cells.add(cell)
+
+            # Preserve Occupied Endpoint
+            if obstacle_detected and cell == endpoint:
+
+                d += RAY_STEP
+                continue
+
+            if inside_map(fmx, fmy):
+
+                occupancy[fmy, fmx] = max(
+                    0.0,
+                    occupancy[fmy, fmx]
+                    - FREE_DECREMENT
+                )
+
+            d += RAY_STEP
+
+        # Mark Detected Obstacle
+        if obstacle_detected and inside_map(mx, my):
+
+            occupancy[my, mx] = min(
+                1.0,
+                occupancy[my, mx]
+                + OCCUPIED_INCREMENT
+            )
+
+
+# Draw Occupancy Map
+def draw_map():
+
+    width = map_display.getWidth()
+    height = map_display.getHeight()
+
+    scale_x = MAP_SIZE / width
+    scale_y = MAP_SIZE / height
+
+    for py in range(0, height, 2):
+
+        for px in range(0, width, 2):
+
+            mx = min(
+                MAP_SIZE - 1,
+                int(px * scale_x)
+            )
+
+            my = max(
+                0,
+                MAP_SIZE - 1 - int(py * scale_y)
+            )
+
+            p = occupancy[my, mx]
+
+            gray = int(
+                (1.0 - p) * 255
+            )
+
+            color = (
+                (gray << 16)
+                | (gray << 8)
+                | gray
+            )
+
+            map_display.setColor(color)
+
+            map_display.fillRectangle(
+                px,
+                py,
+                2,
+                2
+            )
+
+
+# Draw Robot Trajectory
+def draw_trajectory():
+
+    traj_display.setColor(0xFF0000)
+
+    previous_pixel = None
+
+    for mx, my in trajectory_pixels:
+
+        if not inside_map(mx, my):
+            previous_pixel = None
+            continue
+
+        px, py = map_to_display(
+            mx,
+            my,
+            traj_display
+        )
+
+        traj_display.drawPixel(px, py)
+
+        # Connect Consecutive Trajectory Points
+        if previous_pixel is not None:
+
+            traj_display.drawLine(
+                previous_pixel[0],
+                previous_pixel[1],
+                px,
+                py
+            )
+
+        previous_pixel = (px, py)
+
+
+# Compute Configuration Space
+def compute_cspace():
+
+    # Smooth Occupancy Grid
+    smooth = gaussian_filter(
+        occupancy,
+        sigma=0.6
+    )
+
+    # Convert Occupancy Grid to Binary Obstacle Map
+    binary_map = smooth > OCCUPANCY_THRESHOLD
+
+    # Construct Circular Inflation Kernel
+    radius = INFLATION_CELLS
+
+    yy, xx = np.ogrid[
+        -radius:radius + 1,
+        -radius:radius + 1
+    ]
+
+    inflation_kernel = (
+        xx**2 + yy**2 <= radius**2
+    )
+
+    # Inflate Obstacles According to Robot Footprint
+    cspace = binary_dilation(
+        binary_map,
+        structure=inflation_kernel
+    )
+
+    return cspace
+
+
+# Draw Configuration Space
+def draw_cspace(cspace):
+
+    width = cspace_display.getWidth()
+    height = cspace_display.getHeight()
+
+    scale_x = MAP_SIZE / width
+    scale_y = MAP_SIZE / height
+
+    for py in range(0, height, 2):
+
+        for px in range(0, width, 2):
+
+            mx = min(
+                MAP_SIZE - 1,
+                int(px * scale_x)
+            )
+
+            my = max(
+                0,
+                MAP_SIZE - 1 - int(py * scale_y)
+            )
+
+            if cspace[my, mx]:
+
+                # Occupied Configuration
+                cspace_display.setColor(0x000000)
+
+            else:
+
+                # Non-Inflated Configuration
+                cspace_display.setColor(0xFFFFFF)
+
+            cspace_display.fillRectangle(
+                px,
+                py,
+                2,
+                2
+            )
+
+
+# Limit Motor Velocity
+def limit_speed(speed):
+
+    return max(
+        -MAX_SPEED,
+        min(speed, MAX_SPEED)
+    )
+
+
+# Stop Robot
+def stop_robot():
+
+    left_motor.setVelocity(0.0)
+    right_motor.setVelocity(0.0)
+
+
+# Initialize Simulation Variables
+frame = 0
+cspace_done = False
+
+print("Navigation + Mapping")
+print("Total waypoints:", len(full_path))
+print("Map resolution:", MAP_RES, "meters")
+print("Configuration space inflation:",
+      INFLATION_CELLS * MAP_RES, "meters")
+
+
+# Main Simulation Loop
+while robot.step(timestep) != -1:
+
+    frame += 1
+
+    # Retrieve Current Robot Pose
+    x, y, theta = get_pose()
+
+    # Check Sensor Validity
+    if not all(
+        math.isfinite(v)
+        for v in (x, y, theta)
+    ):
+
+        stop_robot()
+        continue
+
+    # Check Whether All Waypoints Are Completed
+    if goal_idx >= len(full_path):
+
+        stop_robot()
+
+        if not cspace_done:
+
+            print("All waypoints completed")
+
+            # Record Final Robot Position
+            trajectory_pixels.append(
+                world_to_map(x, y)
+            )
+
+            # Update Final Displays
+            draw_map()
+            draw_trajectory()
+
+            print("Computing configuration space")
+
+            cspace = compute_cspace()
+
+            draw_cspace(cspace)
+
+            cspace_done = True
+
+            print("Mapping completed")
+
+        continue
+
+    # Retrieve Current Waypoint
+    gx, gy = full_path[goal_idx]
+
+    # Calculate Position Error
+    dx = gx - x
+    dy = gy - y
+
+    # Calculate Distance to Waypoint
+    rho = math.hypot(dx, dy)
+
+    # Calculate Desired Heading
+    desired_heading = math.atan2(dy, dx)
+
+    # Calculate Heading Error
+    alpha = normalize_angle(
+        desired_heading - theta
+    )
+
+    # Retrieve LiDAR Measurements
+    ranges = lidar.getRangeImage()
+
+    # Update Occupancy Grid
+    update_map(
+        x,
+        y,
+        theta,
+        ranges
+    )
+
+    # Check Whether Waypoint Has Been Reached
+    if rho < WAYPOINT_THRESHOLD:
+
+        print(
+            "Reached waypoint",
+            goal_idx + 1,
+            "of",
+            len(full_path)
+        )
+
+        trajectory_pixels.append(
+            world_to_map(x, y)
+        )
+
+        goal_idx += 1
+
+        stop_robot()
+
+        # Brief Pause at Waypoint
+        for _ in range(20):
+
+            if robot.step(timestep) == -1:
+                break
+
+        continue
+
+    # Rotate Toward Waypoint
+    if abs(alpha) > ANGLE_THRESHOLD:
+
+        left_speed = -p_alpha * alpha
+        right_speed = p_alpha * alpha
+
+    # Move Forward With Heading Correction
+    else:
+
+        left_speed = (
+            p_rho * rho
+            - p_alpha * alpha
+        )
+
+        right_speed = (
+            p_rho * rho
+            + p_alpha * alpha
+        )
+
+    # Limit Motor Velocities
+    left_speed = limit_speed(left_speed)
+    right_speed = limit_speed(right_speed)
+
+    # Apply Motor Velocities
+    left_motor.setVelocity(left_speed)
+    right_motor.setVelocity(right_speed)
+
+    # Record Robot Trajectory
+    if frame % 12 == 0:
+
+        trajectory_pixels.append(
+            world_to_map(x, y)
+        )
+
+    # Update Occupancy Map Display
+    if frame % 120 == 0:
+
+        draw_map()
+
+    # Update Trajectory Display
+    if frame % 30 == 0:
+
+        draw_trajectory()
